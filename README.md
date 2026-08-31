@@ -1,2 +1,20 @@
-# equipment-anomaly-detection
-Analysis project for detecting equipment anomalies using time-series sensor data.
+# 프로젝트 이름
+
+## 분석 흐름
+
+1. 문제 정의
+2. 데이터 이해
+3. 전처리·기초 분석
+4. 시계열 패턴 분석
+5. 도메인 해석
+6. 기준 모델·머신러닝
+7. 평가·오류 분석
+8. 정비 판단·문서화
+9. 발표
+
+## 결과물
+
+- 실행 코드
+- README
+- 결과 보고서
+- 발표 자료
