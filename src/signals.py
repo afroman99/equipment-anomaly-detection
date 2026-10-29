@@ -442,6 +442,54 @@ def cycle_table(
     return out[cols]
 
 
+# 이름 뜻: daily(일별) + cycle(주기) + indicators(지표) → 주기 표를 날짜별로 묶어 누설 지표 4개와 주기수를 만든다
+def daily_cycle_indicators(
+    ct: pd.DataFrame,
+    min_cycles: int = 10,
+    normal_start: tuple[float, float] = (7.8, 8.5),
+    hours: tuple[int, int] | None = None,
+) -> pd.DataFrame:
+    """cycle_table 결과를 시작 날짜(index 이름 "day")별로 묶은 일별 지표: 정지_하강_bar분, 충전속도_bar분, 주기_분, 무정지_비율, 주기수.
+
+    ct는 바꾸지 않는다. hours=(h0, h1)이면 시작 hour가 h0~h1(양끝 포함)인 주기만 쓴다.
+    사용 주기 = 완결 & ~장시간부하 & ~저압시작. 지표는 사용 주기 기준:
+    정지_하강_bar분(bar/분) = 정지_하강_bar분 중앙값(NaN 제외), 주기_분 = (next_start - start) 중앙값(분),
+    무정지_비율 = 정지_s == 0인 주기의 비율, 주기수 = 사용 주기 개수(int64).
+    충전속도_bar분(bar/분)만 사용 주기 대신 ~장시간부하 & TP3_시작이 normal_start(bar, 양끝 포함) 안인 주기의 중앙값.
+    주기수 < min_cycles인 날은 지표 4개가 NaN(행과 주기수는 유지).
+    나쁜 방향(누설이 심할수록): 정지_하강 ↑, 충전속도 ↓, 주기_분 ↓, 무정지_비율 ↑.
+    """
+    cols = ["정지_하강_bar분", "충전속도_bar분", "주기_분", "무정지_비율"]
+    if hours is not None:
+        hour = ct["start"].dt.hour
+        ct = ct[(hour >= hours[0]) & (hour <= hours[1])]
+    day = ct["start"].dt.floor("D").rename("day")
+    days = pd.Index(day.unique()).sort_values().rename("day")
+
+    usable = ct["완결"] & ~ct["장시간부하"] & ~ct["저압시작"]
+    u = ct[usable]
+    gu = u.groupby(day[usable])
+    cycle_min = (u["next_start"] - u["start"]) / pd.Timedelta(minutes=1)  # 분
+    no_stop = (u["정지_s"] == 0).astype(float)
+
+    charge_ok = ~ct["장시간부하"] & ct["TP3_시작"].between(normal_start[0], normal_start[1])
+    charge = ct.loc[charge_ok, "충전속도_bar분"].groupby(day[charge_ok]).median()
+
+    out = pd.DataFrame(
+        {
+            "정지_하강_bar분": gu["정지_하강_bar분"].median(),
+            "충전속도_bar분": charge,
+            "주기_분": cycle_min.groupby(day[usable]).median(),
+            "무정지_비율": no_stop.groupby(day[usable]).mean(),
+            "주기수": gu.size(),
+        }
+    ).reindex(days)
+    out["주기수"] = out["주기수"].fillna(0).astype("int64")
+    out.loc[out["주기수"] < min_cycles, cols] = np.nan
+    out.index.name = "day"
+    return out[cols + ["주기수"]]
+
+
 # 이름 뜻: normal(정상) + range(범위) → 기준 구간 일별 값으로 지표별 정상 상한을 계산한다
 def normal_range(
     daily: pd.DataFrame, cols: list[str], q: float = 0.95

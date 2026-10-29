@@ -13,6 +13,7 @@ from src.signals import (
     absorb_short_runs,
     align_to_events,
     cycle_table,
+    daily_cycle_indicators,
     daily_leak_indicators,
     daily_ops,
     drop_rate,
@@ -528,3 +529,67 @@ def test_cycle_table_does_not_mutate_input():
     before = df.copy()
     cycle_table(df)
     pd.testing.assert_frame_equal(df, before)
+
+
+def _ct_df() -> pd.DataFrame:
+    """cycle_table 형식 합성 표. 1/1: 사용 3개 + 제외 3개(장시간·저압·미완결), 1/2: 사용 2개(min_cycles 미만)."""
+    day1, day2 = pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-02")
+    rows = [
+        # start, 주기(분), 완결, 정지_s, TP3_시작, 충전속도, 정지_하강, 장시간
+        (day1 + pd.Timedelta(hours=1), 10, True, 0.0, 8.0, 1.0, 0.1, False),
+        (day1 + pd.Timedelta(hours=2), 20, True, 5.0, 8.0, 2.0, 0.3, False),
+        (day1 + pd.Timedelta(hours=3), 30, True, 5.0, 8.4, 3.0, np.nan, False),
+        (day1 + pd.Timedelta(hours=4), 40, True, 0.0, 8.0, 9.0, 9.0, True),  # 장시간부하
+        (day1 + pd.Timedelta(hours=5), 50, True, 0.0, 6.0, 9.0, 9.0, False),  # 저압시작
+        (day1 + pd.Timedelta(hours=6), np.nan, False, np.nan, 8.0, 5.0, np.nan, False),  # 미완결
+        (day2 + pd.Timedelta(hours=1), 10, True, 0.0, 8.0, 1.0, 0.1, False),
+        (day2 + pd.Timedelta(hours=2), 10, True, 0.0, 8.0, 1.0, 0.1, False),
+    ]
+    st = pd.Series([r[0] for r in rows])
+    gap = pd.to_timedelta([r[1] for r in rows], unit="m")
+    return pd.DataFrame(
+        {
+            "start": st,
+            "next_start": st + gap,
+            "완결": [r[2] for r in rows],
+            "정지_s": [r[3] for r in rows],
+            "TP3_시작": [r[4] for r in rows],
+            "충전속도_bar분": [r[5] for r in rows],
+            "정지_하강_bar분": [r[6] for r in rows],
+            "장시간부하": [r[7] for r in rows],
+            "저압시작": [r[4] < 7.0 for r in rows],
+        }
+    )
+
+
+def test_daily_cycle_indicators_values():
+    d = daily_cycle_indicators(_ct_df(), min_cycles=3)
+    assert d.index.name == "day"
+    assert list(d.columns) == ["정지_하강_bar분", "충전속도_bar분", "주기_분", "무정지_비율", "주기수"]
+    r = d.loc["2020-01-01"]
+    assert r["주기수"] == 3 and d["주기수"].dtype == np.int64
+    assert np.isclose(r["정지_하강_bar분"], 0.2)  # 0.1, 0.3 (NaN 제외)
+    assert np.isclose(r["충전속도_bar분"], 2.5)  # 1,2,3,5 (미완결 포함, 저압시작·장시간부하 제외)
+    assert np.isclose(r["주기_분"], 20.0)
+    assert np.isclose(r["무정지_비율"], 1 / 3)
+
+
+def test_daily_cycle_indicators_min_cycles_nan():
+    d = daily_cycle_indicators(_ct_df(), min_cycles=3)
+    r = d.loc["2020-01-02"]
+    assert r["주기수"] == 2
+    assert r[["정지_하강_bar분", "충전속도_bar분", "주기_분", "무정지_비율"]].isna().all()
+
+
+def test_daily_cycle_indicators_hours_filter():
+    d = daily_cycle_indicators(_ct_df(), min_cycles=1, hours=(2, 3))
+    assert d.loc["2020-01-01", "주기수"] == 2
+    assert np.isclose(d.loc["2020-01-01", "무정지_비율"], 0.0)
+    assert d.loc["2020-01-02", "주기수"] == 1
+
+
+def test_daily_cycle_indicators_does_not_mutate_input():
+    ct = _ct_df()
+    before = ct.copy()
+    daily_cycle_indicators(ct, hours=(0, 23))
+    pd.testing.assert_frame_equal(ct, before)
