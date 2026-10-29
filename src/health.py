@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import ruptures as rpt
 from scipy.stats import chi2
 from sklearn.covariance import MinCovDet
 
@@ -88,3 +89,156 @@ def leak_index(
     )
     out[~ok] = np.nan
     return out
+
+
+# 이름 뜻: change(바뀜) + points(점) → 일별 시계열에서 수준이 바뀌는 날을 찾아 구간표로 돌려준다
+def change_points(
+    s: pd.Series,
+    pen: float | None = None,
+    pen_scale: float = 1.0,
+    model: str = "l2",
+    min_size: int = 5,
+) -> pd.DataFrame:
+    """일별 시계열 s(DatetimeIndex)를 ruptures.Pelt로 구간으로 나눠 구간표를 반환한다. s는 바꾸지 않는다.
+
+    NaN은 먼저 버리고 index 순으로 정렬한다. 잡음 σ는 1차 차분에서 구한다:
+    σ = 1.4826 * median(|diff - median(diff)|) / sqrt(2) (차분 분산 = 2σ²이므로 sqrt(2)로 나눈다).
+    pen이 None이면 pen = pen_scale * 2 * σ² * log(n) (n = NaN 아닌 점 수).
+    l2 비용에 대한 BIC형 벌점이다. 구간 하나를 더 만들 때 잔차제곱합이 이만큼 줄어야 한다.
+    점이 2*min_size개 미만이면 나누지 않고 구간 하나(점이 없으면 빈 표)를 반환한다.
+    출력 index "구간" = 0..k-1, 컬럼: 시작(첫 날), 끝(마지막 날), 일수(점 수), 중앙값, 평균.
+    out.attrs["pen"], out.attrs["sigma"]에 쓴 벌점과 σ를 담는다 (σ를 못 구하면 NaN).
+    """
+    x = s.dropna().sort_index()
+    n = len(x)
+    v = x.to_numpy(dtype=float)
+    dv = np.diff(v)
+    sigma = 1.4826 * np.median(np.abs(dv - np.median(dv))) / np.sqrt(2) if len(dv) else np.nan
+    if pen is None:
+        pen = pen_scale * 2 * sigma**2 * np.log(n) if n > 1 else np.nan
+    if n < 2 * min_size:
+        ends = [n] if n else []
+    else:
+        algo = rpt.Pelt(model=model, min_size=min_size, jump=1).fit(v)
+        ends = algo.predict(pen=pen)  # 각 구간의 끝 위치(제외), 마지막은 n
+    starts = [0] + ends[:-1]
+    rows = []
+    for a, b in zip(starts, ends):
+        seg = x.iloc[a:b]
+        rows.append(
+            {
+                "시작": seg.index[0],
+                "끝": seg.index[-1],
+                "일수": len(seg),
+                "중앙값": float(seg.median()),
+                "평균": float(seg.mean()),
+            }
+        )
+    out = pd.DataFrame(rows, columns=["시작", "끝", "일수", "중앙값", "평균"])
+    out.index.name = "구간"
+    out.attrs["pen"] = float(pen)
+    out.attrs["sigma"] = float(sigma)
+    return out
+
+
+# 이름 뜻: maintenance(정비) + effect(효과) → 정비 전후 일별 지수 창을 비교해 변화율과 판정을 낸다
+def maintenance_effect(
+    s: pd.Series,
+    maint: pd.Series | pd.Index,
+    exclude: pd.DataFrame,
+    base_mask: pd.Series,
+    window: int = 7,
+    min_days: int = 4,
+    n_boot: int = 2000,
+    random_state: int = 0,
+) -> tuple[pd.DataFrame, float]:
+    """정비 시각마다 직전·직후 판정일 창의 중앙값을 비교한 표와 자연 변동 하한을 반환한다. 입력은 바꾸지 않는다.
+
+    docs/01_문제정의.md 1.5 'C의 설계'에 미리 적은 규칙을 따른다.
+    - 판정일 = s가 NaN이 아닌 날. 정비 당일(floor("D"))은 직전·직후 창 어디에도 넣지 않는다.
+    - exclude(start, end 컬럼)의 [start.floor("D"), end.floor("D")]에 걸친 날은 뺀다.
+    - 직전 창 = 정비일 앞 판정일 중 뒤에서 window개, 이전 정비일 뒤로만. 직후 창 = 정비일 뒤 앞에서 window개,
+      다음 정비일 앞으로만. 경계를 넘어 찾지 않고 있는 만큼만 센다.
+    - 변화율 = median(직후) / median(직전) - 1. 신뢰구간 = 직전·직후를 따로 복원추출(n_boot회)한
+      변화율의 2.5, 97.5 분위수.
+    - 하한: base_mask가 True인 판정일만 이어 붙여, 각 날 d의 앞 window개와 뒤 window개(d 제외)가
+      모두 있는 d의 변화율 2.5% 분위수. 그런 d가 없으면 NaN.
+    - 판정: 창 하나라도 min_days 미만이면 "판정 불가"(변화율·신뢰구간 NaN).
+      변화율 < 0 이고 변화율 < 하한이면 "효과 있음", 그 밖은 "효과 없음".
+    출력 index "정비" = 1..K. 두 번째 반환값은 하한(float).
+    """
+    x = s.dropna()
+    bm = pd.Series(np.asarray(base_mask, dtype=bool), index=s.index)
+    base = x[bm.loc[x.index]]
+
+    # 하한: 기준 판정일 각각의 전후 window일 변화율 분포의 2.5% 분위수
+    bv = base.to_numpy(dtype=float)
+    rates = [
+        np.median(bv[i + 1 : i + 1 + window]) / np.median(bv[i - window : i]) - 1
+        for i in range(window, len(bv) - window)
+    ]
+    floor = float(np.percentile(rates, 2.5)) if rates else float("nan")
+
+    # 고장 보고 기간에 걸친 날은 판정일에서 뺀다
+    days = x.index.floor("D")
+    keep = np.ones(len(x), dtype=bool)
+    for st, en in zip(exclude["start"], exclude["end"]):
+        keep &= ~((days >= st.floor("D")) & (days <= en.floor("D")))
+    xv = x[keep]
+    xd = xv.index.floor("D")
+
+    mt = pd.DatetimeIndex(maint).sort_values()
+    md = mt.floor("D")
+    rng = np.random.default_rng(random_state)
+    rows = []
+    for k, m in enumerate(md):
+        lo = md[k - 1] if k > 0 else None
+        hi = md[k + 1] if k + 1 < len(md) else None
+        pre_m = xd < m
+        if lo is not None:
+            pre_m &= xd > lo
+        post_m = xd > m
+        if hi is not None:
+            post_m &= xd < hi
+        pre = xv[pre_m].iloc[-window:]
+        post = xv[post_m].iloc[:window]
+        pre_med = float(pre.median()) if len(pre) else float("nan")
+        post_med = float(post.median()) if len(post) else float("nan")
+        ok = len(pre) >= min_days and len(post) >= min_days
+        if ok:
+            rate = post_med / pre_med - 1
+            pv, qv = pre.to_numpy(dtype=float), post.to_numpy(dtype=float)
+            boot = np.array(
+                [
+                    np.median(rng.choice(qv, len(qv))) / np.median(rng.choice(pv, len(pv))) - 1
+                    for _ in range(n_boot)
+                ]
+            )
+            lo_ci, hi_ci = np.percentile(boot, [2.5, 97.5])
+            verdict = "효과 있음" if rate < 0 and rate < floor else "효과 없음"
+        else:
+            rate = lo_ci = hi_ci = float("nan")
+            verdict = "판정 불가"
+        rows.append(
+            {
+                "정비_시각": mt[k],
+                "직전_시작": pre.index[0] if len(pre) else pd.NaT,
+                "직전_끝": pre.index[-1] if len(pre) else pd.NaT,
+                "직전_일수": len(pre),
+                "직전_중앙값": pre_med,
+                "직후_시작": post.index[0] if len(post) else pd.NaT,
+                "직후_끝": post.index[-1] if len(post) else pd.NaT,
+                "직후_일수": len(post),
+                "직후_중앙값": post_med,
+                "변화율": rate,
+                "변화율_95%_하": lo_ci,
+                "변화율_95%_상": hi_ci,
+                "하한": floor,
+                "판정": verdict,
+            }
+        )
+    cols = ["정비_시각", "직전_시작", "직전_끝", "직전_일수", "직전_중앙값", "직후_시작", "직후_끝",
+            "직후_일수", "직후_중앙값", "변화율", "변화율_95%_하", "변화율_95%_상", "하한", "판정"]
+    out = pd.DataFrame(rows, columns=cols)
+    out.index = pd.RangeIndex(1, len(out) + 1, name="정비")
+    return out, floor
