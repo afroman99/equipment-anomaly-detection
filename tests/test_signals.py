@@ -10,12 +10,14 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from src.signals import (
     STATE_ORDER,
+    absorb_short_runs,
     align_to_events,
     daily_leak_indicators,
     daily_ops,
     drop_rate,
     find_runs,
     flag_out_of_range,
+    frozen_mask,
     label_state,
     normal_range,
     summarize_runs,
@@ -329,3 +331,117 @@ def test_flag_dtype_order_and_immutable():
         assert isinstance(out[c].dtype, pd.CategoricalDtype)
         assert list(out[c].cat.categories) == ["정상", "초과", "보류"]
     pd.testing.assert_frame_equal(daily, before)
+
+
+def _absorb(vals, min_rows=2, ts=None, **kw):
+    s = pd.Series(vals)
+    return list(absorb_short_runs(_ts(len(vals)) if ts is None else ts, s, min_rows, **kw))
+
+
+def test_absorb_examples():
+    assert _absorb([1, 1, 0, 1, 1]) == [1, 1, 1, 1, 1]
+    assert _absorb([0, 0, 1, 0, 0]) == [0, 0, 0, 0, 0]
+    assert _absorb([1, 1, 0, 1, 0, 1, 1]) == [1] * 7
+    assert _absorb([1, 1, 0, 0, 1, 1]) == [1, 1, 0, 0, 1, 1]  # 모두 min_rows 이상이면 그대로
+
+
+def test_absorb_trailing_short_takes_previous():
+    assert _absorb([1, 1, 0, 0, 1]) == [1, 1, 0, 0, 0]
+
+
+def test_absorb_leading_short_backfilled():
+    assert _absorb([0, 1, 1, 1]) == [1, 1, 1, 1]
+
+
+def test_absorb_all_short_unchanged():
+    assert _absorb([0, 1, 0, 1]) == [0, 1, 0, 1]
+
+
+def test_absorb_min_rows_one_is_noop():
+    assert _absorb([1, 0, 1, 0], min_rows=1) == [1, 0, 1, 0]
+
+
+def test_absorb_gap_not_crossed():
+    ts = _ts(6)
+    ts.iloc[3:] += pd.Timedelta(seconds=1000)  # 행 2 -> 3 사이 간격
+    # 덩어리1 [1,1,0]: 0은 앞 구간 1로, 덩어리2 [1,0,0]: 맨 앞 1은 뒤 구간 0으로 (덩어리1 값 사용 안 함)
+    assert _absorb([1, 1, 0, 1, 0, 0], ts=ts) == [1, 1, 1, 0, 0, 0]
+    # 덩어리2가 전부 짧은 구간이면 덩어리1 값으로 채우지 않고 그대로 둔다
+    assert _absorb([1, 1, 1, 0, 1, 0][:6], ts=ts) == [1, 1, 1, 0, 1, 0]
+
+
+def test_absorb_gap_splits_equal_values():
+    ts = _ts(4)
+    ts.iloc[2:] += pd.Timedelta(seconds=1000)
+    # 같은 값 1이라도 간격이 있으면 별개 구간 (각 2행 -> 유지)
+    assert _absorb([1, 1, 1, 1], ts=ts) == [1, 1, 1, 1]
+    # 값이 같아도 간격으로 나뉜 1행 구간은 짧은 구간 취급: 덩어리2 = [0] 하나뿐이라 그대로
+    ts2 = _ts(3)
+    ts2.iloc[2:] += pd.Timedelta(seconds=1000)
+    assert _absorb([1, 1, 0], ts=ts2) == [1, 1, 0]
+
+
+def test_absorb_dtype_index_name_and_immutable():
+    s = pd.Series([1, 1, 0, 1, 1], index=list("abcde"), name="COMP", dtype="int8")
+    ts = _ts(5)
+    ts.index = s.index
+    before = s.copy()
+    out = absorb_short_runs(ts, s)
+    assert out.dtype == s.dtype and out.name == "COMP" and out.index.equals(s.index)
+    assert list(out) == [1] * 5
+    pd.testing.assert_series_equal(s, before)
+
+
+def test_absorb_index_mismatch_raises():
+    s = pd.Series([1, 0, 1], index=[0, 1, 2])
+    ts = _ts(3)
+    ts.index = [5, 6, 7]
+    try:
+        absorb_short_runs(ts, s)
+    except ValueError:
+        return
+    raise AssertionError("ValueError가 나야 한다")
+
+
+def _frozen_df(n=10, const_from=3, const_to=9):
+    """10초 간격 n행. [const_from, const_to] 행(양끝 포함)이 같은 값(7행)."""
+    a = np.arange(n, dtype=float)
+    a[const_from : const_to + 1] = 100.0
+    return pd.DataFrame({"timestamp": _ts(n), "a": a, "b": np.arange(n, dtype=float) * 0 + 5.0})
+
+
+def test_frozen_mask_flags_after_first_equal_row():
+    df = _frozen_df()  # 행 3~9가 같은 값: 행 3은 실제 측정, 행 4~9가 같은 행(6행, 50초)
+    out = frozen_mask(df, ["a"], min_s=50)
+    assert out.name == "frozen" and out.dtype == bool and out.index.equals(df.index)
+    assert list(out) == [False] * 4 + [True] * 6
+
+
+def test_frozen_mask_min_s_large_none():
+    df = _frozen_df()
+    assert not frozen_mask(df, ["a"], min_s=51).any()
+    assert not frozen_mask(df, ["a"], min_s=10000).any()
+
+
+def test_frozen_mask_one_col_changing_breaks():
+    df = _frozen_df()
+    assert frozen_mask(df, ["a", "b"], min_s=50).sum() == 6
+    df["b"] = np.arange(len(df), dtype=float)  # b가 계속 변함 -> 전체가 같지 않음
+    assert not frozen_mask(df, ["a", "b"], min_s=10).any()
+
+
+def test_frozen_mask_gap_breaks_run():
+    df = _frozen_df()
+    df.loc[7:, "timestamp"] += pd.Timedelta(seconds=1000)  # 행 6 -> 7 간격
+    out = frozen_mask(df, ["a"], min_s=50)
+    assert not out.any()  # 4~6(20초), 7~9(20초)로 갈라져 모두 50초 미만
+    out = frozen_mask(df, ["a"], min_s=20)
+    assert list(out) == [False] * 4 + [True] * 6
+
+
+def test_frozen_mask_empty_and_index_kept():
+    df = _frozen_df().iloc[:0]
+    assert len(frozen_mask(df, ["a"])) == 0
+    df = _frozen_df()
+    df.index = list("abcdefghij")
+    assert frozen_mask(df, ["a"], min_s=50).index.equals(df.index)

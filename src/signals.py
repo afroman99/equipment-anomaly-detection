@@ -81,6 +81,76 @@ def find_runs(ts: pd.Series, mask: pd.Series, max_gap_s: float = 60) -> pd.DataF
     )
 
 
+# 이름 뜻: absorb(흡수하다) + short(짧은) + runs(연속 구간) → 짧게 끊긴 0/1 깜빡임을 앞뒤 구간 값으로 메운다
+def absorb_short_runs(
+    ts: pd.Series, s: pd.Series, min_rows: int = 2, max_gap_s: float = 60
+) -> pd.Series:
+    """0/1 신호 s에서 min_rows행 미만인 구간(깜빡임)을 이전 유지 구간 값으로 바꿔 새 Series로 반환.
+
+    구간 = 같은 값이 이어진 행 묶음이며, 인접 행 간격이 max_gap_s초를 넘으면 끊는다(find_runs와 같은 규칙).
+    앞쪽 유지 구간이 같은 덩어리(간격으로 나뉜 단위)에 없으면 뒤쪽 유지 구간 값을 쓰고,
+    덩어리 전체가 짧은 구간뿐이면 그대로 둔다. 간격 너머로는 채우지 않는다.
+    ts는 시간순 정렬을 가정한다. s와 index·name·dtype이 같고 원본은 바꾸지 않는다. ts와 s의 index가 다르면 ValueError.
+    """
+    if not ts.index.equals(s.index):
+        raise ValueError("ts와 s의 index가 다르다")
+    v = s.to_numpy()
+    t = ts.to_numpy()
+    n = len(v)
+    if n == 0:
+        return s.copy()
+
+    # 행 i-1 -> i 간격이 max_gap_s 초과이면 끊김 (첫 행은 끊김)
+    broken = np.ones(n, dtype=bool)
+    broken[1:] = (t[1:] - t[:-1]) / np.timedelta64(1, "s") > max_gap_s
+    new_run = broken.copy()
+    new_run[1:] |= v[1:] != v[:-1]
+    run_start = np.flatnonzero(new_run)  # 구간별 첫 행 위치
+    k = len(run_start)
+    run_id = np.cumsum(new_run) - 1
+    length = np.bincount(run_id, minlength=k)
+    keep = length >= min_rows
+
+    # 구간이 속한 덩어리(간격 기준)의 첫·끝 구간 번호
+    seg_id = np.cumsum(broken[run_start]) - 1
+    seg_first = np.flatnonzero(broken[run_start])[seg_id]
+    seg_last = np.r_[np.flatnonzero(broken[run_start])[1:] - 1, k - 1][seg_id]
+
+    idx = np.arange(k)
+    prev_kept = np.maximum.accumulate(np.where(keep, idx, -1))  # 자기 이전(포함) 가장 가까운 유지 구간
+    next_kept = np.minimum.accumulate(np.where(keep, idx, k)[::-1])[::-1]  # 자기 이후(포함) 가장 가까운 유지 구간
+    prev_ok = prev_kept >= seg_first
+    next_ok = next_kept <= seg_last
+    src = np.where(keep, idx, np.where(prev_ok, prev_kept, np.where(next_ok, next_kept, idx)))
+
+    out = v[run_start][src][run_id]
+    return pd.Series(out, index=s.index, name=s.name, dtype=s.dtype)
+
+
+# 이름 뜻: frozen(얼어붙은) + mask(표시 배열) → 센서 값이 계속 똑같은 기록 정지 구간을 표시한다
+def frozen_mask(
+    df: pd.DataFrame,
+    cols: list[str],
+    min_s: float = 600,
+    time_col: str = "timestamp",
+    max_gap_s: float = 60,
+) -> pd.Series:
+    """cols가 모두 직전 행과 정확히 같은 행(첫 행 제외)이 min_s초 이상 이어진 구간의 행을 True로 표시.
+
+    구간은 find_runs(max_gap_s)로 찾고 duration_s(첫 같은 행~마지막 행)가 min_s 이상이면 얼어붙은 것으로 본다.
+    구간 직전 행은 마지막 실제 측정값이라 False로 둔다. df는 time_col 기준 정렬을 가정한다.
+    index는 df와 같고 이름은 "frozen"인 bool Series를 반환한다.
+    """
+    same = df[cols].diff().eq(0).all(axis=1)  # 첫 행은 diff가 NaN이라 False
+    t = df[time_col]
+    runs = find_runs(t, same, max_gap_s)
+    runs = runs[runs["duration_s"] >= min_s]
+    _, pos, _ = _run_rows(t.to_numpy(), runs)
+    out = np.zeros(len(df), dtype=bool)
+    out[pos] = True
+    return pd.Series(out, index=df.index, name="frozen")
+
+
 # 이름 뜻: value(값) + by_state(상태별) → 운전 상태별로 센서 값을 요약한다
 def value_by_state(
     df: pd.DataFrame, cols: list[str], state: pd.Series, agg: str = "mean"

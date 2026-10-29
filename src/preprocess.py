@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.signals import absorb_short_runs, frozen_mask
+
 ANALOG_COLS = [
     "TP2",
     "TP3",
@@ -59,6 +61,38 @@ def load_metropt3(path: str | Path) -> pd.DataFrame:
     df = df.drop(columns=["Unnamed: 0"])
     df[DIGITAL_COLS] = df[DIGITAL_COLS].astype("int8")
     return df
+
+
+# 이름 뜻: clean(정제하다) + metropt3(데이터셋 이름) → 측정 결함(기록 정지, COMP 깜빡임)만 걸러낸다
+def clean_metropt3(
+    df: pd.DataFrame,
+    analog_cols: list[str] = ANALOG_COLS,
+    comp_col: str = "COMP",
+    time_col: str = "timestamp",
+    min_rows: int = 2,
+    frozen_min_s: float = 600,
+    max_gap_s: float = 60,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """측정 결함만 제거한 (정제 df, 보고표)를 반환. 실제 운전 구간은 지우지 않는다.
+
+    순서: 시간순 안정 정렬 -> 기록 정지 행 제외(아날로그 전부 frozen_min_s초 이상 불변)
+    -> 남은 행에서 min_rows행 미만 COMP 깜빡임을 앞 구간 값으로 보정(max_gap_s초 넘는 간격 너머로는 채우지 않음).
+    보고표는 index "항목"(원본·기록 정지 제외·COMP 채터링 보정·결과), 컬럼 "행 수"·"비율"(원본 행 수 대비).
+    입력 df는 바꾸지 않고 정제 df의 index는 0부터 다시 매긴다.
+    """
+    n0 = len(df)
+    df = df.sort_values(time_col, kind="stable").reset_index(drop=True)
+    frozen = frozen_mask(df, analog_cols, frozen_min_s, time_col, max_gap_s)
+    df = df[~frozen].reset_index(drop=True)
+    comp = absorb_short_runs(df[time_col], df[comp_col], min_rows, max_gap_s)
+    n_fixed = int((comp != df[comp_col]).sum())
+    df = df.assign(**{comp_col: comp})
+    counts = [n0, int(frozen.sum()), n_fixed, len(df)]
+    report = pd.DataFrame(
+        {"행 수": counts, "비율": [c / n0 if n0 else float("nan") for c in counts]},
+        index=pd.Index(["원본", "기록 정지 제외", "COMP 채터링 보정", "결과"], name="항목"),
+    )
+    return df, report
 
 
 # 이름 뜻: find(찾기) + gaps(공백) → 기록이 끊긴 시간 공백을 찾는다
