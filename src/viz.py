@@ -4,6 +4,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 
+# 이름 뜻: plot(그리기) + timeseries(시계열) → 기간을 정해 센서 값을 시간축에 그린다
 def plot_timeseries(
     df: pd.DataFrame,
     cols: list[str],
@@ -27,6 +28,7 @@ def plot_timeseries(
     return ax
 
 
+# 이름 뜻: shade(음영) + windows(기간들) → 고장·정비 같은 기간을 그래프에 음영으로 칠한다
 def shade_windows(
     ax: plt.Axes,
     windows: pd.DataFrame,
@@ -41,6 +43,7 @@ def shade_windows(
     return ax
 
 
+# 이름 뜻: plot(그리기) + event_aligned(사건 기준 정렬) → 사건 전후 평균 모양을 그린다
 def plot_event_aligned(
     aligned: pd.DataFrame,
     col: str,

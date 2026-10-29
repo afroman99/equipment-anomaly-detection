@@ -52,6 +52,7 @@ FAILURES = pd.DataFrame(
 )
 
 
+# 이름 뜻: load(불러오기) + metropt3(데이터셋 이름) → 원본 CSV를 읽어 분석용 형태로 만든다
 def load_metropt3(path: str | Path) -> pd.DataFrame:
     """원본 CSV를 읽어 timestamp 파싱, 이름 없는 인덱스 열 제거, 디지털 신호를 int8로 바꿔 반환."""
     df = pd.read_csv(path, parse_dates=["timestamp"])
@@ -60,6 +61,7 @@ def load_metropt3(path: str | Path) -> pd.DataFrame:
     return df
 
 
+# 이름 뜻: find(찾기) + gaps(공백) → 기록이 끊긴 시간 공백을 찾는다
 def find_gaps(ts: pd.Series, min_gap_s: float = 60) -> pd.DataFrame:
     """연속된 두 기록 사이 간격이 min_gap_s초를 넘는 구간(결측 구간)을 시작·끝·길이(시간)로 반환."""
     ts = ts.sort_values().reset_index(drop=True)
@@ -74,6 +76,7 @@ def find_gaps(ts: pd.Series, min_gap_s: float = 60) -> pd.DataFrame:
     )
 
 
+# 이름 뜻: gaps(공백) + in_window(창 안의) → 지정한 기간과 겹치는 시간 공백만 고른다
 def gaps_in_window(
     gaps: pd.DataFrame, start: str | pd.Timestamp, end: str | pd.Timestamp
 ) -> pd.DataFrame:

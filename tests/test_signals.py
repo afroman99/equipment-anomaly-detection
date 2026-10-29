@@ -11,10 +11,13 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from src.signals import (
     STATE_ORDER,
     align_to_events,
+    daily_leak_indicators,
     daily_ops,
     drop_rate,
     find_runs,
+    flag_out_of_range,
     label_state,
+    normal_range,
     summarize_runs,
     value_by_state,
 )
@@ -211,3 +214,118 @@ def test_daily_ops_splits_days():
     assert len(out) == 2
     assert np.isclose(out["기록_h"].iloc[0], 20 / 3600)  # 23:59:40, :50
     assert out["부하진입"].tolist() == [1, 0]
+
+
+def _leak_df(idle_start: str, idle_min: float, loads_s=(), slope=-0.05) -> pd.DataFrame:
+    """idle_start부터 idle_min분 COMP==1(TP3 선형 하강), 이어서 loads_s초짜리 부하 구간들(사이 1행 COMP==1)."""
+    t0 = pd.Timestamp(idle_start)
+    n = int(idle_min * 6) + 1
+    rows = [(t0 + pd.Timedelta(seconds=10 * i), 1, 8.0 + slope * (10 * i / 60)) for i in range(n)]
+    t = rows[-1][0]
+    for d in loads_s:
+        for _ in range(int(d / 10) + 1):
+            t += pd.Timedelta(seconds=10)
+            rows.append((t, 0, 9.0))
+        t += pd.Timedelta(seconds=10)
+        rows.append((t, 1, 9.0))
+    return pd.DataFrame(rows, columns=["timestamp", "COMP", "TP3"])
+
+
+def test_daily_leak_night_drop_positive():
+    out = daily_leak_indicators(_leak_df("2020-01-01 02:00:00", 6))
+    row = out.loc["2020-01-01"]
+    assert abs(row["새벽_압력하강_bar분"] - 0.05) < 1e-9
+    assert row["새벽_구간수"] == 1
+
+
+def test_daily_leak_outside_night_is_nan():
+    out = daily_leak_indicators(_leak_df("2020-01-01 07:00:00", 6))
+    row = out.loc["2020-01-01"]
+    assert np.isnan(row["새벽_압력하강_bar분"])
+    assert row["새벽_구간수"] == 0
+
+
+def test_daily_leak_short_idle_excluded():
+    out = daily_leak_indicators(_leak_df("2020-01-01 02:00:00", 4))
+    row = out.loc["2020-01-01"]
+    assert np.isnan(row["새벽_압력하강_bar분"])
+    assert row["새벽_구간수"] == 0
+
+
+def test_daily_leak_charge_time_mean():
+    out = daily_leak_indicators(_leak_df("2020-01-01 07:00:00", 1, loads_s=(60, 120, 180)))
+    row = out.loc["2020-01-01"]
+    assert row["충전시간_초"] == 120
+    assert row["부하주기수"] == 3
+    assert row["최장부하_분"] == 3.0
+
+
+def test_daily_leak_charge_time_mean_not_median():
+    out = daily_leak_indicators(_leak_df("2020-01-01 07:00:00", 1, loads_s=(60, 60, 300)))
+    row = out.loc["2020-01-01"]
+    assert row["충전시간_초"] == 140
+    assert row["최장부하_분"] == 5.0
+
+
+def test_daily_leak_columns_and_index():
+    df = _leak_df("2020-01-01 02:00:00", 6)
+    before = df.copy()
+    out = daily_leak_indicators(df)
+    assert out.index.name == "day"
+    assert list(out.columns) == [
+        "기록_h", "부하율", "시간당_부하횟수", "충전시간_초",
+        "새벽_압력하강_bar분", "새벽_구간수", "부하주기수", "최장부하_분",
+    ]
+    pd.testing.assert_frame_equal(df, before)
+
+
+def test_normal_range_basic():
+    daily = pd.DataFrame({"a": list(range(1, 21)) + [np.nan]})
+    out = normal_range(daily, ["a"], q=0.95)
+    assert out.index.name == "지표"
+    assert list(out.columns) == ["기준_일수", "중앙값", "상한"]
+    assert out.loc["a", "기준_일수"] == 20
+    assert out.loc["a", "중앙값"] == 10.5
+    assert out.loc["a", "상한"] == pd.Series(range(1, 21)).quantile(0.95)
+
+
+def _flag_inputs():
+    daily = pd.DataFrame(
+        {"x": [5.0, 15.0, np.nan], "n": [10, 10, 10]},
+        index=pd.Index(["d1", "d2", "d3"], name="day"),
+    )
+    limits = pd.DataFrame({"상한": [10.0]}, index=pd.Index(["x"], name="지표"))
+    return daily, limits
+
+
+def test_flag_out_of_range_basic():
+    daily, limits = _flag_inputs()
+    out = flag_out_of_range(daily, limits, {})
+    assert list(out["x"]) == ["정상", "초과", "보류"]
+
+
+def test_flag_min_count_hold_priority():
+    daily, limits = _flag_inputs()
+    daily["n"] = [10, 2, 10]
+    out = flag_out_of_range(daily, limits, {"x": ("n", 3)})
+    assert list(out["x"]) == ["정상", "보류", "보류"]
+
+
+def test_flag_min_count_ignored_for_unlisted():
+    daily, limits = _flag_inputs()
+    daily["n"] = [0, 0, 0]
+    out = flag_out_of_range(daily, limits, {"other": ("n", 3)})
+    assert list(out["x"]) == ["정상", "초과", "보류"]
+
+
+def test_flag_dtype_order_and_immutable():
+    daily = pd.DataFrame({"a": [1.0, 20.0], "b": [30.0, 1.0]}, index=pd.Index(["d1", "d2"], name="day"))
+    limits = pd.DataFrame({"상한": [10.0, 10.0]}, index=pd.Index(["b", "a"], name="지표"))
+    before = daily.copy()
+    out = flag_out_of_range(daily, limits, {})
+    assert list(out.columns) == ["b", "a"]
+    assert out.index.equals(daily.index)
+    for c in out.columns:
+        assert isinstance(out[c].dtype, pd.CategoricalDtype)
+        assert list(out[c].cat.categories) == ["정상", "초과", "보류"]
+    pd.testing.assert_frame_equal(daily, before)

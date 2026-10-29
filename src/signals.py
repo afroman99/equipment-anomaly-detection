@@ -6,6 +6,7 @@ import pandas as pd
 STATE_ORDER = ["정지", "무부하", "부하", "기타"]
 
 
+# 이름 뜻: label(이름표 붙이기) + state(운전 상태) → 행마다 정지/무부하/부하/기타를 붙인다
 def label_state(
     current: pd.Series,
     off_max: float = 0.5,
@@ -47,6 +48,7 @@ def label_state(
     )
 
 
+# 이름 뜻: find(찾기) + runs(연속 구간) → 조건이 끊기지 않고 이어진 구간을 찾는다
 def find_runs(ts: pd.Series, mask: pd.Series, max_gap_s: float = 60) -> pd.DataFrame:
     """mask가 연속 True인 구간의 start/end(시각), duration_s(초), n_rows를 반환.
 
@@ -79,6 +81,7 @@ def find_runs(ts: pd.Series, mask: pd.Series, max_gap_s: float = 60) -> pd.DataF
     )
 
 
+# 이름 뜻: value(값) + by_state(상태별) → 운전 상태별로 센서 값을 요약한다
 def value_by_state(
     df: pd.DataFrame, cols: list[str], state: pd.Series, agg: str = "mean"
 ) -> pd.DataFrame:
@@ -88,6 +91,7 @@ def value_by_state(
     return out
 
 
+# 이름 뜻: align(줄 세우기) + to_events(사건 기준) → 사건 시각을 0초로 두고 앞뒤 데이터를 모은다
 def align_to_events(
     df: pd.DataFrame,
     event_times: pd.Series,
@@ -117,6 +121,7 @@ def align_to_events(
     return out
 
 
+# 이름 뜻: run(구간) + rows(행) → 각 구간에 속한 행 위치를 펼친다 (내부용)
 def _run_rows(t: np.ndarray, runs: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """각 구간 [start, end]에 드는 행 위치를 한 번에 펼쳐 (run_id, pos, n_per_run)을 반환."""
     lo = np.searchsorted(t, runs["start"].to_numpy(), side="left")
@@ -127,6 +132,7 @@ def _run_rows(t: np.ndarray, runs: pd.DataFrame) -> tuple[np.ndarray, np.ndarray
     return run_id, pos, n
 
 
+# 이름 뜻: summarize(요약) + runs(연속 구간) → 구간마다 센서 값의 최소·최대·중앙값 등을 붙인다
 def summarize_runs(
     df: pd.DataFrame,
     runs: pd.DataFrame,
@@ -147,6 +153,7 @@ def summarize_runs(
     return pd.concat([runs, g], axis=1)
 
 
+# 이름 뜻: drop(하락) + rate(속도) → 구간마다 압력이 1분에 얼마나 떨어지는지 구한다
 def drop_rate(
     df: pd.DataFrame, runs: pd.DataFrame, col: str = "TP3", time_col: str = "timestamp"
 ) -> pd.Series:
@@ -171,6 +178,7 @@ def drop_rate(
     return pd.Series(slope, index=runs.index, name=f"{col}_slope")
 
 
+# 이름 뜻: daily(일별) + ops(operations, 운전) → 하루 단위 운전 요약(기록 시간, 부하율 등)
 def daily_ops(
     df: pd.DataFrame, comp_col: str = "COMP", time_col: str = "timestamp", max_gap_s: float = 60
 ) -> pd.DataFrame:
@@ -199,3 +207,95 @@ def daily_ops(
     out["시간당_부하진입"] = out["부하진입"] / rec
     out.index.name = "day"
     return out[["기록_h", "부하_h", "부하율", "부하진입", "시간당_부하진입"]]
+
+
+# 이름 뜻: daily(일별) + leak(누설) + indicators(지표) → 하루 단위 누설 지표 4개를 계산한다
+def daily_leak_indicators(
+    df: pd.DataFrame,
+    comp_col: str = "COMP",
+    pressure_col: str = "TP3",
+    time_col: str = "timestamp",
+    night_hours: tuple[int, int] = (0, 5),
+    min_idle_s: float = 300,
+    max_gap_s: float = 60,
+) -> pd.DataFrame:
+    """일별 누설 지표: 기록_h, 부하율, 시간당_부하횟수, 충전시간_초, 새벽_압력하강_bar분, 새벽_구간수, 부하주기수, 최장부하_분.
+
+    df는 time_col 기준 정렬을 가정한다. 모든 지표는 값이 클수록 누설이 심한 방향이다.
+    충전시간_초 = 부하(COMP==0) 구간 길이 평균. 최장부하_분 = 같은 구간 길이 최댓값(분), 참고용(판정 지표 아님).
+    새벽_압력하강_bar분 = 시작 hour가 night_hours
+    (양끝 포함)이고 min_idle_s 이상인 무생산(COMP==1) 구간의 압력 하강 속도(-기울기, 양수=빠지는 중) 중앙값.
+    구간은 시작 날짜로 묶는다. 구간이 없는 날은 지표 NaN, 개수 0.
+    """
+    ops = daily_ops(df, comp_col, time_col, max_gap_s)
+    ts = df[time_col]
+    out = ops[["기록_h", "부하율", "시간당_부하진입"]].rename(
+        columns={"시간당_부하진입": "시간당_부하횟수"}
+    )
+
+    # 부하 구간(충전): 시작 날짜별 길이 평균·최댓값과 개수
+    load = find_runs(ts, df[comp_col] == 0, max_gap_s)
+    g = load["duration_s"].groupby(load["start"].dt.floor("D"))
+    out["충전시간_초"] = g.mean().reindex(out.index)
+    out["최장부하_분"] = g.max().reindex(out.index) / 60  # 초 → 분
+    out["부하주기수"] = g.size().reindex(out.index).fillna(0).astype("int64")
+
+    # 새벽 무생산 구간: min_idle_s 이상, 시작 hour가 night_hours 범위(양끝 포함)
+    idle = find_runs(ts, df[comp_col] == 1, max_gap_s)
+    hour = idle["start"].dt.hour
+    idle = idle[
+        (idle["duration_s"] >= min_idle_s) & (hour >= night_hours[0]) & (hour <= night_hours[1])
+    ]
+    fall = -drop_rate(df, idle, pressure_col, time_col)  # bar/분, 양수 = 압력이 빠지는 속도
+    g = fall.groupby(idle["start"].dt.floor("D"))
+    out["새벽_압력하강_bar분"] = g.median().reindex(out.index)
+    out["새벽_구간수"] = g.size().reindex(out.index).fillna(0).astype("int64")
+
+    return out[
+        ["기록_h", "부하율", "시간당_부하횟수", "충전시간_초", "새벽_압력하강_bar분", "새벽_구간수", "부하주기수", "최장부하_분"]
+    ]
+
+
+# 이름 뜻: normal(정상) + range(범위) → 기준 구간 일별 값으로 지표별 정상 상한을 계산한다
+def normal_range(
+    daily: pd.DataFrame, cols: list[str], q: float = 0.95
+) -> pd.DataFrame:
+    """지표별 기준_일수, 중앙값, 상한(q 분위수)을 돌려준다. NaN은 뺀다. index 이름은 "지표"."""
+    rows = {}
+    for col in cols:
+        v = daily[col].dropna()
+        rows[col] = {"기준_일수": int(len(v)), "중앙값": v.median(), "상한": v.quantile(q)}
+    out = pd.DataFrame.from_dict(rows, orient="index", columns=["기준_일수", "중앙값", "상한"])
+    out["기준_일수"] = out["기준_일수"].astype("int64")
+    out.index.name = "지표"
+    return out
+
+
+# 이름 뜻: flag(표시하기) + out_of_range(범위를 벗어난) → 날짜·지표별로 정상/초과/보류를 표시한다
+def flag_out_of_range(
+    daily: pd.DataFrame,
+    limits: pd.DataFrame,
+    min_count: dict[str, tuple[str, int]],
+) -> pd.DataFrame:
+    """날짜·지표별 판정(category: 정상, 초과, 보류)을 돌려준다. 보류가 초과보다 우선.
+
+    보류 = 값 NaN 또는 min_count의 구간 수 < 최소 개수. 그 외 값 > limits["상한"]이면 초과.
+    min_count에 없는 지표는 개수 조건 없이 판정한다. 없는 컬럼은 KeyError(컬럼 이름 포함).
+    """
+    cats = ["정상", "초과", "보류"]
+    out = {}
+    for col in limits.index:
+        if col not in daily.columns:
+            raise KeyError(f"daily에 지표 컬럼이 없음: {col}")
+        v = daily[col]
+        hold = v.isna()
+        if col in min_count:
+            cnt_col, n_min = min_count[col]
+            if cnt_col not in daily.columns:
+                raise KeyError(f"daily에 구간 수 컬럼이 없음: {cnt_col}")
+            hold = hold | (daily[cnt_col] < n_min)
+        label = pd.Series("정상", index=daily.index, dtype=object)
+        label[v > limits.loc[col, "상한"]] = "초과"
+        label[hold] = "보류"
+        out[col] = pd.Categorical(label, categories=cats)
+    return pd.DataFrame(out, index=daily.index, columns=list(limits.index))

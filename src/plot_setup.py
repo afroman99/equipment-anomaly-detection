@@ -12,6 +12,7 @@ _FONT_CANDIDATES = {
 }
 
 
+# 이름 뜻: setup(설정) + korean_font(한글 폰트) → 그래프에 한글이 깨지지 않게 폰트를 맞춘다
 def setup_korean_font(font: str | None = None) -> str:
     """한글 폰트를 설정하고 실제로 적용된 폰트 이름을 반환.
 
