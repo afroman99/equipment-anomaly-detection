@@ -12,6 +12,7 @@ from src.signals import (
     STATE_ORDER,
     absorb_short_runs,
     align_to_events,
+    cycle_table,
     daily_leak_indicators,
     daily_ops,
     drop_rate,
@@ -445,3 +446,85 @@ def test_frozen_mask_empty_and_index_kept():
     df = _frozen_df()
     df.index = list("abcdefghij")
     assert frozen_mask(df, ["a"], min_s=50).index.equals(df.index)
+
+
+def _cycle_df() -> pd.DataFrame:
+    """10초 간격 40행: 주기1(부하 0~5, 무부하 6~8, 정지 9~14, 기타 15~17), 주기2(부하 18~26, 정지 27~30, 무부하 31~34), 끝 부하 35~39."""
+    n = 40
+    i = np.arange(n)
+    comp = np.ones(n, dtype=int)
+    comp[0:6] = comp[18:27] = comp[35:40] = 0
+    cur = np.full(n, 2.0)  # 기타
+    cur[6:9] = cur[31:35] = 4.0  # 무부하
+    cur[9:15] = cur[27:31] = 0.2  # 정지
+    p = np.full(n, 8.0)
+    p[0:6] = 7.0 + 0.1 * i[0:6]
+    p[9:15] = 9.0 - 0.1 * i[9:15]  # 분당 -0.6
+    p[18:27] = 6.5 + 0.1 * (i[18:27] - 18)
+    p[27:31] = 8.0 - 0.05 * i[27:31]  # 분당 -0.3
+    p[35:40] = 9.0
+    return pd.DataFrame({"timestamp": _ts(n), "COMP": comp, "Motor_current": cur, "TP3": p})
+
+
+def test_cycle_table_values():
+    ct = cycle_table(_cycle_df(), long_load_s=80)
+    assert len(ct) == 3
+    assert list(ct["완결"]) == [True, True, False]
+    assert list(ct["start"]) == [pd.Timestamp("2020-01-01") + pd.Timedelta(seconds=s) for s in (0, 180, 350)]
+    assert ct["next_start"].iloc[0] == pd.Timestamp("2020-01-01 00:03:00")
+    assert pd.isna(ct["next_start"].iloc[2])
+    assert np.allclose(ct["부하_s"], [60, 90, 50])  # 마지막은 다음 행이 없어 끝-시작+중앙값 간격
+    assert np.allclose(ct["무부하_s"].iloc[:2], [30, 40])
+    assert np.allclose(ct["정지_s"].iloc[:2], [60, 40])
+    assert np.allclose(ct["기타_s"].iloc[:2], [30, 0])
+    assert np.allclose(ct["비생산_s"].iloc[:2], [120, 80])
+    assert np.allclose(ct["TP3_시작"], [7.0, 6.5, 9.0])
+    assert np.allclose(ct["TP3_끝"], [7.5, 7.3, 9.0])
+    assert np.allclose(ct["TP3_다음시작"].iloc[:2], [6.5, 9.0])
+    assert np.allclose(ct["충전속도_bar분"], [0.5, 0.8 / 1.5, 0.0])
+    assert np.allclose(ct["정지_하강_bar분"].iloc[:2], [0.6, 0.3])  # 양수 = 하강
+    assert np.allclose(ct["비생산_하강_bar분"].iloc[:2], [1.0 / 2, (7.3 - 9.0) / (80 / 60)])
+    assert ct.iloc[2][["무부하_s", "정지_s", "기타_s", "비생산_s", "TP3_다음시작", "정지_하강_bar분", "비생산_하강_bar분"]].isna().all()
+    assert list(ct["장시간부하"]) == [False, True, False]
+    assert list(ct["저압시작"]) == [False, True, False]  # 7.0 < 7.0 은 False
+
+
+def test_cycle_table_gap_inside_cycle_not_complete():
+    df = _cycle_df()
+    df.loc[12:, "timestamp"] += pd.Timedelta(seconds=1000)  # 주기1 비부하 구간 안
+    ct = cycle_table(df)
+    assert list(ct["완결"]) == [False, True, False]
+    assert ct.iloc[0][["무부하_s", "정지_s", "기타_s", "비생산_s", "정지_하강_bar분"]].isna().all()
+    assert np.isclose(ct["부하_s"].iloc[0], 60)
+    assert np.isclose(ct["정지_s"].iloc[1], 40)
+
+
+def test_cycle_table_gap_after_load_uses_median_step():
+    df = _cycle_df()
+    df.loc[6:, "timestamp"] += pd.Timedelta(seconds=1000)  # 부하 직후 큰 간격
+    ct = cycle_table(df)
+    assert np.isclose(ct["부하_s"].iloc[0], 50 + 10)  # 끝-시작 + 중앙값 간격
+    assert not ct["완결"].iloc[0]
+
+
+def test_cycle_table_min_stop_rows():
+    ct = cycle_table(_cycle_df(), min_stop_rows=5)
+    assert np.isclose(ct["정지_하강_bar분"].iloc[0], 0.6)
+    assert pd.isna(ct["정지_하강_bar분"].iloc[1])  # 정지 행 4개
+
+
+def test_cycle_table_no_load_empty():
+    df = _cycle_df()
+    df["COMP"] = 1
+    ct = cycle_table(df)
+    ref = cycle_table(_cycle_df())
+    assert len(ct) == 0
+    assert list(ct.columns) == list(ref.columns)
+    assert len(cycle_table(df.iloc[:0])) == 0
+
+
+def test_cycle_table_does_not_mutate_input():
+    df = _cycle_df()
+    before = df.copy()
+    cycle_table(df)
+    pd.testing.assert_frame_equal(df, before)

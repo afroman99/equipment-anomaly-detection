@@ -326,6 +326,122 @@ def daily_leak_indicators(
     ]
 
 
+# 이름 뜻: cycle(주기) + table(표) → 부하 구간 하나를 한 행으로 두고 부하와 그 뒤 비부하 구간을 요약한다
+def cycle_table(
+    df: pd.DataFrame,
+    comp_col: str = "COMP",
+    current_col: str = "Motor_current",
+    pressure_col: str = "TP3",
+    time_col: str = "timestamp",
+    max_gap_s: float = 60,
+    off_max: float = 0.5,
+    idle: tuple[float, float] = (3.5, 4.5),
+    min_stop_rows: int = 3,
+    long_load_s: float = 3600,
+    low_start_bar: float = 7.0,
+) -> pd.DataFrame:
+    """부하(COMP==0) 구간 하나 + 다음 부하 시작 전까지의 비부하 구간을 한 행(주기)으로 요약한다.
+
+    df는 time_col 기준 정렬을 가정하고 원본은 바꾸지 않는다. 컬럼 이름은 pressure_col과 무관하게 TP3_*로 고정.
+    완결 = 다음 부하 구간이 있고, 이 부하 시작~다음 부하 시작 사이 인접 행 간격이 모두 max_gap_s 이하.
+    부하_s = 부하 마지막 행 다음 행의 시각 - 부하 시작(그 행이 마지막 부하 행과 max_gap_s 이내일 때),
+    아니면(다음 행이 없거나 간격이 큼) 부하 끝-시작 + df 표본 간격 중앙값(초).
+    무부하_s/정지_s/기타_s = 비부하 구간 행별 머문 시간(다음 행 시각 - 이 행 시각, 초)의 상태별 합
+    (label_state(comp=...) 기준). 비생산_s = 다음 부하 시작 - (부하 시작 + 부하_s). 미완결 주기는 이 값들이 NaN.
+    TP3_시작/끝/다음시작 = 부하 첫 행/마지막 행/다음 부하 첫 행의 압력(bar). 충전속도_bar분 = (끝-시작)/(부하_s/60).
+    정지_하강_bar분 = 정지 상태 행의 압력-시간(분) 최소제곱 기울기의 부호를 뒤집은 값(양수 = 압력 하강),
+    압력 NaN 행은 빼고 min_stop_rows행 미만이면 NaN. 비생산_하강_bar분 = (끝-다음시작)/(비생산_s/60).
+    장시간부하 = 부하_s >= long_load_s, 저압시작 = TP3_시작 < low_start_bar. 부하가 없으면 빈 표.
+    """
+    cols = [
+        "start", "next_start", "완결", "부하_s", "무부하_s", "정지_s", "기타_s", "비생산_s",
+        "TP3_시작", "TP3_끝", "TP3_다음시작", "충전속도_bar분", "정지_하강_bar분",
+        "비생산_하강_bar분", "장시간부하", "저압시작",
+    ]
+    ts = df[time_col]
+    t = ts.to_numpy()
+    n = len(t)
+    runs = find_runs(ts, df[comp_col] == 0, max_gap_s)
+    k = len(runs)
+    if k == 0:
+        dtypes = {c: "float64" for c in cols}
+        dtypes.update({"start": ts.dtype, "next_start": ts.dtype, "완결": "bool", "장시간부하": "bool", "저압시작": "bool"})
+        return pd.DataFrame({c: pd.Series(dtype=dtypes[c]) for c in cols})
+
+    one_s = np.timedelta64(1, "s")
+    p = df[pressure_col].to_numpy(dtype=float)
+    first = np.searchsorted(t, runs["start"].to_numpy(), side="left")  # 부하 첫 행 위치
+    last = np.searchsorted(t, runs["end"].to_numpy(), side="right") - 1  # 부하 마지막 행 위치
+    nxt = np.r_[first[1:], -1]  # 다음 부하 첫 행 위치 (마지막 주기는 -1)
+    has_next = nxt >= 0
+    nxt0 = np.maximum(nxt, 0)  # 인덱싱용 (has_next가 False인 곳은 값을 쓰지 않는다)
+
+    # 완결: 다음 부하가 있고 first~nxt 사이에 max_gap_s 초과 간격이 없다
+    bad = np.zeros(n, dtype=bool)
+    bad[1:] = (t[1:] - t[:-1]) / one_s > max_gap_s  # bad[j] = 행 j-1 -> j 가 끊김
+    cum_bad = np.cumsum(bad)
+    complete = has_next & (cum_bad[nxt0] - cum_bad[first] == 0)  # first+1..nxt 의 끊김 수
+
+    # 부하_s: 마지막 부하 행 다음 행 시각 기준, 간격이 크거나 다음 행이 없으면 표본 간격 중앙값(초)으로 보정
+    step = np.median((t[1:] - t[:-1]) / one_s) if n > 1 else np.nan
+    after = np.minimum(last + 1, n - 1)
+    near = (last + 1 < n) & ((t[after] - t[last]) / one_s <= max_gap_s)
+    load_s = np.where(near, (t[after] - t[first]) / one_s, (t[last] - t[first]) / one_s + step)
+
+    # 비부하 구간 [last+1, nxt) 행별 머문 시간을 상태별로 합산 (완결 주기만)
+    state = label_state(df[current_col], off_max, idle, comp=df[comp_col]).to_numpy()
+    cyc = np.flatnonzero(complete)
+    stretch = pd.DataFrame({"start": t[last[cyc] + 1], "end": t[nxt[cyc] - 1]})
+    sid, pos, _ = _run_rows(t, stretch)
+    cid = cyc[sid]  # 행이 속한 주기 번호
+    dwell = (t[pos + 1] - t[pos]) / one_s  # 비부하 구간 다음에는 항상 행(최소 다음 부하 시작)이 있다
+    st = state[pos]
+    by_state = {s: np.bincount(cid, np.where(st == s, dwell, 0.0), k) for s in ("무부하", "정지", "기타")}
+
+    # 정지 상태 행의 압력 기울기(drop_rate와 같은 최소제곱), t는 부하 시작 기준 분
+    y = p[pos]
+    use = (st == "정지") & ~np.isnan(y)
+    cu, yu = cid[use], y[use]
+    tu = (t[pos[use]] - t[first[cu]]) / np.timedelta64(1, "m")
+    cnt = np.bincount(cu, minlength=k)
+    s_t, s_y = np.bincount(cu, tu, k), np.bincount(cu, yu, k)
+    s_ty, s_tt = np.bincount(cu, tu * yu, k), np.bincount(cu, tu * tu, k)
+    den = cnt * s_tt - s_t**2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slope = np.where((cnt >= min_stop_rows) & (den > 0), (cnt * s_ty - s_t * s_y) / den, np.nan)
+
+    nan = np.full(k, np.nan)
+    start_t = t[first]
+    next_t = np.where(complete, t[nxt0], np.datetime64("NaT"))
+    idle_off = np.where(complete, (next_t - start_t) / one_s - load_s, nan)  # 비생산_s (초)
+    p_start, p_end = p[first], p[last]
+    p_next = np.where(complete, p[nxt0], nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        charge = (p_end - p_start) / (load_s / 60)  # bar/분
+        idle_drop = (p_end - p_next) / (idle_off / 60)  # bar/분
+    out = pd.DataFrame(
+        {
+            "start": start_t,
+            "next_start": next_t,
+            "완결": complete,
+            "부하_s": load_s,
+            "무부하_s": np.where(complete, by_state["무부하"], nan),
+            "정지_s": np.where(complete, by_state["정지"], nan),
+            "기타_s": np.where(complete, by_state["기타"], nan),
+            "비생산_s": idle_off,
+            "TP3_시작": p_start,
+            "TP3_끝": p_end,
+            "TP3_다음시작": p_next,
+            "충전속도_bar분": charge,
+            "정지_하강_bar분": np.where(complete, -slope, nan),
+            "비생산_하강_bar분": idle_drop,
+            "장시간부하": load_s >= long_load_s,
+            "저압시작": p_start < low_start_bar,
+        }
+    )
+    return out[cols]
+
+
 # 이름 뜻: normal(정상) + range(범위) → 기준 구간 일별 값으로 지표별 정상 상한을 계산한다
 def normal_range(
     daily: pd.DataFrame, cols: list[str], q: float = 0.95
