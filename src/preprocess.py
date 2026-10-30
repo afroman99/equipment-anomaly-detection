@@ -90,7 +90,9 @@ def clean_metropt3(
     counts = [n0, int(frozen.sum()), n_fixed, len(df)]
     report = pd.DataFrame(
         {"행 수": counts, "비율": [c / n0 if n0 else float("nan") for c in counts]},
-        index=pd.Index(["원본", "기록 정지 제외", "COMP 채터링 보정", "결과"], name="항목"),
+        index=pd.Index(
+            ["원본", "기록 정지 제외", "COMP 채터링 보정", "결과"], name="항목"
+        ),
     )
     return df, report
 
