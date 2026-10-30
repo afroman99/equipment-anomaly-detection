@@ -8,7 +8,14 @@ import pandas as pd
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
-from src.health import change_points, fit_baseline, leak_index, maintenance_effect
+from src.health import (
+    change_points,
+    cycle_anomaly_scores,
+    fit_baseline,
+    grade_segments,
+    leak_index,
+    maintenance_effect,
+)
 
 COLS = ["a", "b"]
 WORSE = {"a": 1, "b": 1}
@@ -237,3 +244,113 @@ def test_effect_inputs_not_mutated():
     pd.testing.assert_series_equal(mask, m0)
     pd.testing.assert_series_equal(maint, mt0)
     pd.testing.assert_frame_equal(exc, e0)
+
+
+# ---- cycle_anomaly_scores ----
+FEATS = ["x", "y"]
+
+
+def _ct(n=100, seed=0):
+    """정상 군집 n행(fold 0: 앞 40, fold 1: 다음 40, NaN: 뒤 n-80)."""
+    rng = np.random.default_rng(seed)
+    ct = pd.DataFrame(rng.normal(size=(n, 2)), columns=FEATS, index=pd.RangeIndex(100, 100 + n))
+    fold = pd.Series(np.nan, index=ct.index)
+    fold.iloc[:40] = 0
+    fold.iloc[40:80] = 1
+    return ct, fold
+
+
+def test_scores_far_cycle_is_higher():
+    for model in ("iforest", "autoencoder"):
+        ct, fold = _ct()
+        ct.iloc[90] = [30.0, -30.0]  # NaN fold 주기 하나를 멀리 둔다
+        out = cycle_anomaly_scores(ct, FEATS, fold, model=model)
+        assert out.index.equals(ct.index)
+        assert out["점수"].iloc[90] > out["점수"].drop(out.index[90]).max()
+
+
+def test_scores_cross_fit_hides_own_fold():
+    for model in ("iforest", "autoencoder"):
+        ct, fold = _ct()
+        ct.iloc[5] = [30.0, 30.0]  # fold 0 학습 주기. fold 1로 학습한 모델이 점수를 매긴다
+        out = cycle_anomaly_scores(ct, FEATS, fold, model=model)
+        rest = out["점수"].iloc[:40].drop(out.index[5])
+        # iforest는 극단값끼리 점수가 같아질(포화) 수 있어 최댓값과는 >= 로 비교한다
+        assert out["점수"].iloc[5] >= rest.max() and out["점수"].iloc[5] > rest.median()
+
+
+def test_scores_unused_cycle_is_scored_and_deterministic():
+    ct, fold = _ct()
+    a = cycle_anomaly_scores(ct, FEATS, fold)
+    b = cycle_anomaly_scores(ct, FEATS, fold)
+    assert a["점수"].iloc[80:].notna().all()  # 학습에 안 쓴 주기도 점수가 있다
+    assert np.allclose(a["점수"], b["점수"])  # 고정 시드
+
+
+def test_scores_autoencoder_columns_and_mean():
+    ct, fold = _ct()
+    out = cycle_anomaly_scores(ct, FEATS, fold, model="autoencoder")
+    assert list(out.columns) == ["점수", "오차_x", "오차_y"]
+    assert np.allclose(out["점수"], out[["오차_x", "오차_y"]].mean(axis=1))  # 결측 표시 컬럼 없음
+
+
+def test_scores_nan_feature_handled_and_all_nan_row():
+    ct, fold = _ct()
+    ct.iloc[3, 0] = np.nan  # 학습 주기 일부 결측 -> 대체 + 결측 표시
+    ct.iloc[85] = np.nan  # 피처가 모두 NaN인 NaN fold 주기
+    for model in ("iforest", "autoencoder"):
+        out = cycle_anomaly_scores(ct, FEATS, fold, model=model)
+        assert np.isfinite(out.iloc[3]["점수"])
+        assert out.iloc[85].isna().all()
+        assert out.drop(out.index[85])["점수"].notna().all()
+
+
+def test_scores_errors():
+    ct, fold = _ct()
+    try:
+        cycle_anomaly_scores(ct, ["x", "zzz"], fold)
+        assert False, "KeyError 기대"
+    except KeyError as e:
+        assert "zzz" in str(e)
+    try:
+        cycle_anomaly_scores(ct, FEATS, fold.where(fold == 0))
+        assert False, "ValueError 기대"
+    except ValueError:
+        pass
+    try:
+        cycle_anomaly_scores(ct, FEATS, fold, model="svm")
+        assert False, "ValueError 기대"
+    except ValueError:
+        pass
+
+
+def test_scores_inputs_not_mutated():
+    ct, fold = _ct()
+    ct.iloc[3, 0] = np.nan
+    ct0, f0 = ct.copy(), fold.copy()
+    cycle_anomaly_scores(ct, FEATS, fold)
+    cycle_anomaly_scores(ct, FEATS, fold, model="autoencoder")
+    pd.testing.assert_frame_equal(ct, ct0)
+    pd.testing.assert_series_equal(fold, f0)
+
+
+# ---- grade_segments ----
+def test_grade_segments_boundaries_and_days():
+    days = pd.date_range("2020-01-01", periods=6, freq="D", name="day")
+    s = pd.Series([1.0, 1.0, 2.0, np.nan, 3.0, 5.0], index=days)
+    seg = pd.DataFrame(
+        {
+            "시작": [days[0], days[2], days[4]],
+            "끝": [days[1], days[3], days[4]],  # days[5]는 어느 구간에도 안 속함
+            "중앙값": [1.0, 2.0, 3.0],
+        }
+    )
+    seg0, s0 = seg.copy(), s.copy()
+    g, g_day = grade_segments(seg, s, t_normal=1.0, t_maint=2.0)
+    assert list(g["등급"]) == ["정상", "주의", "정비 필요"]  # 경계값: 같으면 낮은 등급
+    assert "등급" not in seg.columns
+    pd.testing.assert_frame_equal(seg, seg0)
+    pd.testing.assert_series_equal(s, s0)
+    assert g_day.index.name == "day" and len(g_day) == 5  # NaN 날 제외
+    assert list(g_day.iloc[:4]) == ["정상", "정상", "주의", "정비 필요"]
+    assert g_day.iloc[4] is None

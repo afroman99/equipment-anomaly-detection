@@ -5,6 +5,11 @@ import pandas as pd
 import ruptures as rpt
 from scipy.stats import chi2
 from sklearn.covariance import MinCovDet
+from sklearn.ensemble import IsolationForest
+from sklearn.impute import SimpleImputer
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 
 # 이름 뜻: fit(맞추다) + baseline(기준) → 기준 구간 행으로 평균 벡터와 공분산 행렬을 구한다
@@ -242,3 +247,110 @@ def maintenance_effect(
     out = pd.DataFrame(rows, columns=cols)
     out.index = pd.RangeIndex(1, len(out) + 1, name="정비")
     return out, floor
+
+
+# 이름 뜻: cycle(주기) + anomaly(이상) + scores(점수들) → 주기 표 각 행의 이상 점수를 교차 적합으로 계산한다
+def cycle_anomaly_scores(
+    ct: pd.DataFrame,
+    feature_cols: list[str],
+    train_fold: pd.Series,
+    model: str = "iforest",
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """주기 표 ct(행 = 주기)의 feature_cols로 주기별 이상 점수(클수록 이상)를 구한다. 입력은 바꾸지 않는다.
+
+    train_fold: ct와 같은 길이의 Series. 학습 주기는 fold 번호(0, 1, ...), 학습에 안 쓰는 주기는 NaN.
+    전처리: SimpleImputer(median, add_indicator=True) -> StandardScaler (학습 fold에만 맞춘다).
+    - model="iforest": IsolationForest(300그루). 점수 = -score_samples.
+    - model="autoencoder": 전처리 후 Z를 MLPRegressor((6,3,6), tanh, early stopping)로 Z -> Z 학습.
+      점수 = 재구성 오차 제곱의 Z 전체 컬럼 평균(표준화 공간, 결측 표시 컬럼 포함).
+      추가 컬럼 "오차_{col}" = feature_cols 각각의 재구성 오차 제곱 (모두 결측인 컬럼은 NaN).
+    교차 적합: fold k 주기는 fold k를 뺀 학습 주기로 학습한 모델이 점수를 매긴다.
+    NaN 주기는 fold별 모델 점수의 평균. fold가 1개뿐이면 ValueError.
+    feature_cols가 ct에 없으면 KeyError. feature_cols가 모두 NaN인 행은 모든 출력이 NaN.
+    출력 index = ct.index, 컬럼: "점수" (+ autoencoder면 "오차_{col}"들).
+    """
+    missing = [c for c in feature_cols if c not in ct.columns]
+    if missing:
+        raise KeyError(f"ct에 없는 피처: {missing}")
+    if model not in ("iforest", "autoencoder"):
+        raise ValueError(f"model은 'iforest' 또는 'autoencoder'여야 한다: {model!r}")
+    if len(train_fold) != len(ct):
+        raise ValueError(f"train_fold 길이 {len(train_fold)} != ct 길이 {len(ct)}")
+
+    fold = train_fold.to_numpy(dtype=float)
+    fold_ids = np.unique(fold[~np.isnan(fold)])
+    if len(fold_ids) < 2:
+        raise ValueError(f"교차 적합에는 fold가 2개 이상 필요하다: {len(fold_ids)}개")
+
+    x = ct[feature_cols].to_numpy(dtype=float)
+    nf = len(feature_cols)
+    ncol = 1 + (nf if model == "autoencoder" else 0)
+
+    def _score_with(train_x: np.ndarray) -> np.ndarray:
+        """train_x로 모델을 맞추고 x 전체의 (행 수, ncol) 점수 행렬을 반환한다."""
+        pre = Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
+                ("scaler", StandardScaler()),
+            ]
+        )
+        if model == "iforest":
+            pipe = Pipeline(
+                [*pre.steps, ("model", IsolationForest(n_estimators=300, random_state=random_state))]
+            )
+            pipe.fit(train_x)
+            return (-pipe.score_samples(x))[:, None]
+        z_train = pre.fit_transform(train_x)
+        ae = MLPRegressor(
+            hidden_layer_sizes=(6, 3, 6),
+            activation="tanh",
+            early_stopping=True,
+            max_iter=2000,
+            random_state=random_state,
+        ).fit(z_train, z_train)
+        z = pre.transform(x)
+        err = (z - ae.predict(z)) ** 2
+        # 전부 결측인 피처는 imputer가 버리므로 남은 피처만 앞쪽 컬럼에 대응한다 (그 뒤는 결측 표시 컬럼)
+        kept = ~np.isnan(pre.named_steps["imputer"].statistics_)
+        per_feat = np.full((len(x), nf), np.nan)
+        per_feat[:, kept] = err[:, : kept.sum()]
+        return np.column_stack([err.mean(axis=1), per_feat])
+
+    out = np.full((len(x), ncol), np.nan)
+    acc = np.zeros((len(x), ncol))
+    unused = np.isnan(fold)
+    for k in fold_ids:
+        res = _score_with(x[(fold != k) & ~unused])
+        own = fold == k
+        out[own] = res[own]
+        acc[unused] += res[unused]
+    out[unused] = acc[unused] / len(fold_ids)
+    out[np.isnan(x).all(axis=1)] = np.nan
+
+    cols = ["점수"] + ([f"오차_{c}" for c in feature_cols] if model == "autoencoder" else [])
+    return pd.DataFrame(out, index=ct.index, columns=cols)
+
+
+# 이름 뜻: grade(등급) + segments(구간들) → 구간 중앙값으로 등급을 붙이고 날마다 그 날의 등급을 돌려준다
+def grade_segments(
+    seg: pd.DataFrame,
+    s: pd.Series,
+    t_normal: float,
+    t_maint: float,
+) -> tuple[pd.DataFrame, pd.Series]:
+    """change_points 결과 seg에 "등급" 컬럼을 붙이고 s의 날별 등급을 반환한다. 입력은 바꾸지 않는다.
+
+    중앙값 <= t_normal → "정상", <= t_maint → "주의", 그 밖 → "정비 필요".
+    두 번째 반환: s의 NaN 아닌 날(index 이름 유지)마다 그 날이 속한 구간(시작 <= 날 <= 끝)의 등급
+    (object Series). 어느 구간에도 안 속하면 None.
+    """
+    graded = seg.copy()
+    graded["등급"] = np.select(
+        [graded["중앙값"] <= t_normal, graded["중앙값"] <= t_maint], ["정상", "주의"], "정비 필요"
+    )
+    days = s.dropna().index
+    g_day = pd.Series([None] * len(days), index=days, dtype=object)
+    for _, r in graded.iterrows():
+        g_day[(days >= r["시작"]) & (days <= r["끝"])] = r["등급"]
+    return graded, g_day
